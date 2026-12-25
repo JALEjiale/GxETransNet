@@ -1,5 +1,5 @@
 """
-data_loader.py - 数据加载模块（修复版）
+data_loader.py - 数据加载模块
 数据集说明：
 - 1144数据集
 - 419数据集
@@ -18,7 +18,7 @@ import os
 
 # 数据根目录配置
 # 请根据实际环境修改此路径
-DATA_ROOT = Path(os.environ.get('GXE_DATA_ROOT', r'/home/lijiale/data'))
+DATA_ROOT = Path(os.environ.get('GXE_DATA_ROOT', r'/home/lijiale/GxEtransNet/data'))
 
 # 测试模式：当数据不存在时生成随机数据
 TEST_MODE = os.environ.get('GXE_TEST_MODE', '0').strip().lower() in ('1', 'true', 'yes')
@@ -150,9 +150,9 @@ def load_sample_ids(dataset_name: str) -> Optional[List[str]]:
 
 # 各数据集的性状列表
 TRAITS = {
-    '100':  ['BPP', 'BW', 'FD', 'FL', 'FS', 'FWPB', 'GP', 'LP', 'LU', 'M', 'SBno', 'SBnode', 'SI'],
-    '419':  ['BPP', 'BW', 'FD', 'FL', 'FS', 'FWPB', 'GP', 'LP', 'LU', 'M', 'SBno', 'SBnode', 'SI'],
-    '1144': ['BPP', 'BW', 'FL', 'FS', 'GP', 'LP', 'LU', 'M', 'SBno', 'SI'],
+    '100':  ['FL', 'GP', 'FWPB', 'BW', 'LP', 'SI'],
+    '419':  ['FL', 'GP', 'FWPB', 'BW', 'LP', 'SI'],
+    '1144': ['FL', 'GP', 'FWPB', 'BW', 'LP', 'SI'],
 }
 
 # 数据集样本数映射
@@ -872,7 +872,7 @@ def diagnose_environment_files(dataset_name: str, trait: str):
 
 
 if __name__ == '__main__':
-    # 保留：环境文件与表型文件的匹配诊断（与实验方案无关）
-    for trait in ['BW', 'SI', 'BPP']:
-        diagnose_environment_files('419', trait)
-        diagnose_environment_files('100', trait)
+    # 环境文件与表型文件的匹配诊断
+    for dataset_name in TRAITS:
+        for trait in TRAITS[dataset_name]:
+            diagnose_environment_files(dataset_name, trait)
