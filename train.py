@@ -472,8 +472,6 @@ class StreamingTrainer:
     def __init__(self, model, device='cpu'):
         self.model = model
         self.device = device
-        self._optimizer = None
-        self._optimizer_cfg = None
 
     def train_on_chunks(
             self,
@@ -492,8 +490,6 @@ class StreamingTrainer:
             build_memmap_if_missing: bool = True,
             objective: str = 'additive',
             env_dropout: float = 0.0,
-            loss_scale: float = 1.0,
-            reuse_optimizer: bool = False,
     ):
         """
         逐块训练模型，每次只加载一部分SNP
@@ -540,18 +536,7 @@ class StreamingTrainer:
         y_np = pheno[e_idx, n_idx].astype(np.float32, copy=False)
         env_np = env_feats[e_idx].astype(np.float32, copy=False)
 
-        loss_scale = float(loss_scale if loss_scale is not None else 1.0)
-        if loss_scale <= 0.0:
-            loss_scale = 1.0
-
-        opt_cfg = (float(lr), float(weight_decay))
-        if bool(reuse_optimizer) and (self._optimizer is not None) and (self._optimizer_cfg == opt_cfg):
-            optimizer = self._optimizer
-        else:
-            optimizer = AdamW(self.model.parameters(), lr=float(lr), weight_decay=float(weight_decay))
-            if bool(reuse_optimizer):
-                self._optimizer = optimizer
-                self._optimizer_cfg = opt_cfg
+        optimizer = AdamW(self.model.parameters(), lr=float(lr), weight_decay=float(weight_decay))
         objective_norm = str(objective).lower().strip()
         if objective_norm == '':
             objective_norm = 'additive'
@@ -634,7 +619,7 @@ class StreamingTrainer:
                     stdp = torch.sqrt(torch.mean(yp * yp) + 1e-8)
                     stdt = torch.sqrt(torch.mean(yt * yt) + 1e-8)
                     corr = cov / (stdp * stdt + 1e-8)
-                    loss = (1.0 - corr) * loss_scale
+                    loss = (1.0 - corr)
                     loss.backward()
                     optimizer.step()
                     loss_sum += float(loss.item())
@@ -657,9 +642,9 @@ class StreamingTrainer:
                         stdp = torch.sqrt(torch.mean(yp * yp) + 1e-8)
                         stdt = torch.sqrt(torch.mean(yt * yt) + 1e-8)
                         corr = cov / (stdp * stdt + 1e-8)
-                        loss = (1.0 - corr) * loss_scale
+                        loss = (1.0 - corr)
                     else:
-                        loss = criterion(pred, batch_y) * loss_scale
+                        loss = criterion(pred, batch_y)
                     loss.backward()
                     optimizer.step()
                     loss_sum += float(loss.item())
@@ -716,7 +701,7 @@ class StreamingTrainer:
                             be = X_env[s:s + batch_size]
                             br = residual[s:s + batch_size]
                             p = _model_forward(bg, be, chunk_id=int(ci)).float()
-                            loss = (2.0 / float(used)) * torch.mean(br * p) * loss_scale
+                            loss = (2.0 / float(used)) * torch.mean(br * p)
                             loss.backward()
                             del bg, p
                     torch.nn.utils.clip_grad_norm_(self.model.parameters(), 5.0)
@@ -881,7 +866,7 @@ class StreamingTrainer:
                         be = X_env[s:s + batch_size]
                         br = residual[s:s + batch_size]
                         p = _model_forward(bg, be, chunk_id=int(ci)).float()
-                        loss = (2.0 / float(used)) * torch.mean(br * p) * loss_scale
+                        loss = (2.0 / float(used)) * torch.mean(br * p)
                         loss.backward()
                         del bg, p
                 torch.nn.utils.clip_grad_norm_(self.model.parameters(), 5.0)
@@ -1178,8 +1163,6 @@ def finetune_on_419(
         use_memmap: bool = True,
         build_memmap_if_missing: bool = True,
         env_dropout: float = 0.0,
-        aux_1144_weight: float = 0.0,
-        aux_1144_max_chunks: int = 1,
         include_locs: Optional[List[str]] = None,
         objective: str = 'additive',
 ) -> Tuple[nn.Module, DataScaler, Dict]:
@@ -1248,79 +1231,17 @@ def finetune_on_419(
     # 【关键】使用流式训练器进行微调
     trainer = StreamingTrainer(model, device)
 
-    aux_1144_weight = float(aux_1144_weight or 0.0)
-    aux_1144_max_chunks = int(aux_1144_max_chunks or 0)
-    if aux_1144_weight > 0.0 and aux_1144_max_chunks < 1:
-        aux_1144_max_chunks = 1
-
-    if aux_1144_weight <= 0.0:
-        model = trainer.train_on_chunks(
-            '419', env_train, pheno_train, n_samples,
-            chunk_size=chunk_size, n_epochs=n_epochs,
-            lr=lr_other, batch_size=batch_size,
-            weight_decay=weight_decay,
-            max_chunks=None if max_snps is None else int(np.ceil(max_snps / chunk_size)),
-            use_memmap=use_memmap,
-            build_memmap_if_missing=build_memmap_if_missing,
-            objective=objective,
-            env_dropout=float(env_dropout or 0.0),
-        )
-    else:
-        env_aux = np.zeros((1, int(env_train.shape[1])), dtype=np.float32)
-        from data_loader import get_available_envs, load_phenotype
-        envs_1144 = get_available_envs('1144', trait)
-        if not envs_1144:
-            raise ValueError(f'[1144/{trait}] 没有找到环境文件，无法进行辅助监督')
-        y1144 = load_phenotype('1144', trait, envs_1144[0])
-        if y1144 is None or int(len(y1144)) != int(SAMPLE_COUNTS['1144']):
-            raise ValueError(f'[1144/{trait}] 表型加载失败或样本数不一致')
-        y1144 = y1144.astype(np.float32, copy=False)
-        mask = ~np.isnan(y1144)
-        if int(mask.sum()) < 10:
-            raise ValueError(f'[1144/{trait}] 有效表型太少，无法进行辅助监督')
-        mu = float(np.nanmean(y1144))
-        sd = float(np.nanstd(y1144))
-        if sd <= 0.0:
-            sd = 1.0
-        y1144_s = ((y1144 - mu) / sd).reshape(1, -1).astype(np.float32, copy=False)
-
-        for ep in range(int(n_epochs)):
-            trainer.train_on_chunks(
-                '419',
-                env_train,
-                pheno_train,
-                n_samples=n_samples,
-                chunk_size=chunk_size,
-                n_epochs=1,
-                lr=lr_other,
-                weight_decay=weight_decay,
-                batch_size=batch_size,
-                max_chunks=None if max_snps is None else int(np.ceil(max_snps / chunk_size)),
-                use_memmap=use_memmap,
-                build_memmap_if_missing=build_memmap_if_missing,
-                objective=objective,
-                env_dropout=float(env_dropout or 0.0),
-                reuse_optimizer=True,
-            )
-            trainer.train_on_chunks(
-                '1144',
-                env_aux,
-                y1144_s,
-                n_samples=int(SAMPLE_COUNTS['1144']),
-                chunk_size=chunk_size,
-                n_epochs=1,
-                lr=lr_other,
-                weight_decay=weight_decay,
-                batch_size=min(int(batch_size), 64),
-                max_chunks=int(aux_1144_max_chunks),
-                use_memmap=use_memmap,
-                build_memmap_if_missing=build_memmap_if_missing,
-                objective='standard',
-                env_dropout=1.0,
-                loss_scale=float(aux_1144_weight),
-                reuse_optimizer=True,
-            )
-        model = trainer.model
+    model = trainer.train_on_chunks(
+        '419', env_train, pheno_train, n_samples,
+        chunk_size=chunk_size, n_epochs=n_epochs,
+        lr=lr_other, batch_size=batch_size,
+        weight_decay=weight_decay,
+        max_chunks=None if max_snps is None else int(np.ceil(max_snps / chunk_size)),
+        use_memmap=use_memmap,
+        build_memmap_if_missing=build_memmap_if_missing,
+        objective=objective,
+        env_dropout=float(env_dropout or 0.0),
+    )
 
     # 保存模型
     env_dim = env_s.shape[1]
@@ -1365,9 +1286,6 @@ def train_full_pipeline(
     fk['chunk_size'] = chunk_size
 
     fk_train = dict(fk)
-    fk_train.pop('residual_gxeblup', None)
-    fk_train.pop('debug_max_chunks', None)
-    fk_train.pop('debug_max_chunks_predict', None)
 
     temp_model, _ = build_model_for_pretrain(trait, model_type, device, chunk_size=chunk_size)
     env_dim = temp_model.env_enc.backbone[0].in_features
