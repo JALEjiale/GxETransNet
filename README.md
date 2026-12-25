@@ -41,9 +41,9 @@ pip install torch numpy pandas scipy scikit-learn openpyxl shap matplotlib
 ## Running Experiments
 ```bash
 # Run only for specific traits
-python run_experiment.py --traits FL --models gxetransnet --cv_mode env --cv_folds 5 --skip_baseline
+python run_experiment.py --traits FL --models gxetransnet --chunk_size 43512 --finetune_epochs 30 --batch_size_finetune 64 --env_dropout 0.1 --skip_baselines
 # Run only SHAP analysis
-python run_experiment.py --traits FL --models gxetransnet --cv_mode env --cv_folds 5 --skip_baseline --run_shap
+python run_experiment.py --traits FL --models gxetransnet --chunk_size 43512 --finetune_epochs 30 --batch_size_finetune 64 --env_dropout 0.1 --skip_baselines --run_shap --shap_fold 0 --shap_n_background 50 --shap_n_explain 100 --shap_top_k 100 --shap_chunk_id 0
 ```
 ## Data Availability
 No complete raw dataset is uploaded to this repository.Demo data are available from the corresponding author on reasonable request.
