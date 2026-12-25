@@ -1,34 +1,26 @@
 """
 evaluate.py - 模型预测性能评估
-三数据集合并(1144+419+100=1663)后的 Grouped CV（仅保留 cv_env：留出环境评估）
+三数据集合并(1144+419+100=1663)后的 Grouped CV（cv_env：留出环境评估）
   - cv_env: 留出环境（评估跨环境泛化，支持 env_group_by 与 merge_envs_by_key）
 
-评估指标：PCC、RMSE、MAE
+评估指标：PCC
 """
-import copy
 import numpy as np
 import pandas as pd
 import torch
 import torch.nn as nn
-import torch.optim
 import warnings
 from scipy.stats import pearsonr
 from pathlib import Path
 from typing import Dict, List, Optional
 
 from data_loader import DataScaler
-from models import GBLUP, GxEBLUP, RandomForestGxE
 from train import (
-    train_full_pipeline,
-    pretrain_on_1144,
-    build_model_for_pretrain,
     build_model_for_finetune,
     StreamingTrainer,
     ChunkedGenoLoader,
     MultiDatasetChunkedGenoLoader,
-    load_model_from_checkpoint,
 )
-from torch.utils.data import DataLoader
 
 RESULT_DIR = Path('./results')
 RESULT_DIR.mkdir(exist_ok=True, parents=True)
@@ -78,97 +70,32 @@ def _export_per_sample_predictions(
     pd.DataFrame(recs).to_csv(out_path, index=False)
 
 
-def _load_or_train_residual_model(
-        trait: str,
-        model_type: str,
-        device: str,
-        env_dim: int,
-        chunk_size: int,
-        pretrain_kwargs: Optional[Dict],
-        finetune_kwargs: Optional[Dict],
-) -> tuple[nn.Module, Path]:
-    fk = finetune_kwargs or {}
-    ckpt = SAVE_DIR / f'finetune_419_{model_type}_{trait}_residual_gxeblup_chunk{chunk_size}_env{env_dim}.pt'
-    if ckpt.exists():
-        print(f'  加载已有的残差微调权重: {ckpt}')
-        m, _ = load_model_from_checkpoint(ckpt, device=device)
-        return m, ckpt
-
-    temp_model, _ = build_model_for_pretrain(trait, model_type, device, chunk_size=chunk_size)
-    pt_env_dim = temp_model.env_enc.backbone[0].in_features
-    pretrain_path = SAVE_DIR / f'pretrain_1144_{model_type}_{trait}_chunk{chunk_size}_env{pt_env_dim}.pt'
-    legacy_pretrain_path = SAVE_DIR / f'pretrain_1201_{model_type}_{trait}_chunk{chunk_size}_env{pt_env_dim}.pt'
-    if (not pretrain_path.exists()) and legacy_pretrain_path.exists():
-        pretrain_path = legacy_pretrain_path
-    if pretrain_path.exists():
-        print(f'  加载已有的预训练权重: {pretrain_path}')
-        try:
-            m_pt, _ = load_model_from_checkpoint(pretrain_path, device=device)
-        except Exception as e:
-            print(f'  警告: 预训练权重加载失败，将重新预训练: {e}')
-            m_pt, _, _ = pretrain_on_1144(
-                trait,
-                model_type=model_type,
-                device=device,
-                n_epochs=(pretrain_kwargs or {}).get('n_epochs', 50),
-                chunk_size=chunk_size,
-            )
-    else:
-        m_pt, _, _ = pretrain_on_1144(
-            trait,
-            model_type=model_type,
-            device=device,
-            n_epochs=(pretrain_kwargs or {}).get('n_epochs', 50),
-            chunk_size=chunk_size,
-        )
-
-    model_kw = fk.get('model_kw')
-    model, _ = build_model_for_finetune(trait, model_type, device, chunk_size=chunk_size, model_kw=model_kw)
-    model.load_state_dict(m_pt.state_dict(), strict=False)
-    return model, ckpt
-
-
 def compute_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> Dict:
-    """计算 PCC、RMSE、MAE，自动过滤 NaN，并返回有效样本数。"""
+    """计算 PCC，自动过滤 NaN，并返回有效样本数。"""
     mask = ~(np.isnan(y_true) | np.isnan(y_pred))
     yt, yp = y_true[mask], y_pred[mask]
     n = int(len(yt))
-    yt_std = float(np.std(yt)) if n else float('nan')
-    yp_std = float(np.std(yp)) if n else float('nan')
-    yt_min = float(np.min(yt)) if n else float('nan')
-    yt_max = float(np.max(yt)) if n else float('nan')
-    yp_min = float(np.min(yp)) if n else float('nan')
-    yp_max = float(np.max(yp)) if n else float('nan')
     if n < 2:
-        return {'PCC': np.nan, 'RMSE': np.nan, 'MAE': np.nan, 'n_valid': n, 'reason': 'n_valid<2',
-                'yt_std': yt_std, 'yp_std': yp_std, 'yt_min': yt_min, 'yt_max': yt_max, 'yp_min': yp_min, 'yp_max': yp_max}
+        return {'PCC': np.nan, 'n_valid': n, 'reason': 'n_valid<2'}
+    yt_std = float(np.std(yt))
+    yp_std = float(np.std(yp))
     if np.isclose(yt_std, 0.0, atol=1e-12):
-        return {'PCC': np.nan, 'RMSE': np.nan, 'MAE': np.nan, 'n_valid': n, 'reason': 'y_true_constant',
-                'yt_std': yt_std, 'yp_std': yp_std, 'yt_min': yt_min, 'yt_max': yt_max, 'yp_min': yp_min, 'yp_max': yp_max}
+        return {'PCC': np.nan, 'n_valid': n, 'reason': 'y_true_constant'}
     if np.isclose(yp_std, 0.0, atol=1e-12):
-        return {'PCC': np.nan, 'RMSE': np.nan, 'MAE': np.nan, 'n_valid': n, 'reason': 'y_pred_constant',
-                'yt_std': yt_std, 'yp_std': yp_std, 'yt_min': yt_min, 'yt_max': yt_max, 'yp_min': yp_min, 'yp_max': yp_max}
+        return {'PCC': np.nan, 'n_valid': n, 'reason': 'y_pred_constant'}
     with warnings.catch_warnings(record=True) as ws:
         warnings.simplefilter('always')
         pcc, _ = pearsonr(yt, yp)
         if ws:
             msg = str(ws[-1].message)
             if 'constant' in msg.lower():
-                return {'PCC': np.nan, 'RMSE': np.nan, 'MAE': np.nan, 'n_valid': n, 'reason': 'pearson_constant_warning',
-                        'yt_std': yt_std, 'yp_std': yp_std, 'yt_min': yt_min, 'yt_max': yt_max, 'yp_min': yp_min, 'yp_max': yp_max}
-    return {
-        'PCC':  float(pcc),
-        'RMSE': float(np.sqrt(np.mean((yt - yp) ** 2))),
-        'MAE':  float(np.mean(np.abs(yt - yp))),
-        'n_valid': n,
-        'reason': '',
-        'yt_std': yt_std, 'yp_std': yp_std, 'yt_min': yt_min, 'yt_max': yt_max, 'yp_min': yp_min, 'yp_max': yp_max,
-    }
+                return {'PCC': np.nan, 'n_valid': n, 'reason': 'pearson_constant_warning'}
+    return {'PCC': float(pcc), 'n_valid': n, 'reason': ''}
 
 
 def aggregate_metrics(rows: List[Dict], group_col: str = 'model') -> pd.DataFrame:
     df = pd.DataFrame(rows)
-    return df.groupby(group_col)[['PCC', 'RMSE', 'MAE']].agg(['mean', 'std'])
+    return df.groupby(group_col)[['PCC']].agg(['mean', 'std'])
 
 
 @torch.no_grad()
@@ -316,13 +243,13 @@ def run_grouped_cv_experiment(
 ) -> pd.DataFrame:
     from sklearn.model_selection import GroupKFold
     from data_loader import build_merged_dataset, load_sample_ids
-    from models import GBLUP, GxEBLUP, RandomForestGxE
+    from models import GBLUP, GxEBLUP
     import inspect
     import data_loader as _dl
 
     cv_mode = str(cv_mode or '').lower().strip()
     if cv_mode != 'env':
-        raise ValueError(f'当前代码仅保留 cv_env（留出环境）实验，cv_mode 只能为 env，当前={cv_mode}')
+        raise ValueError(f'cv_mode 只能为 env（留出环境），当前={cv_mode}')
     env_group_by = str(env_group_by or 'dataset_env').lower().strip()
     if env_group_by not in ('dataset_env', 'env'):
         raise ValueError(f'env_group_by 仅支持 dataset_env|env，当前={env_group_by}')
@@ -390,7 +317,7 @@ def run_grouped_cv_experiment(
     lr = float(fk.get('lr_other', 5e-4))
     wd = float(fk.get('weight_decay', 0.0))
     env_dropout = float(fk.get('env_dropout', 0.0) or 0.0)
-    objective = str(fk.get('objective', 'additive') or 'additive')
+    objective = str(fk.get('objective', 'pcc') or 'pcc')
 
     splits = []
     if env_group_by == 'env':
@@ -509,29 +436,6 @@ def run_grouped_cv_experiment(
                 objective=objective,
                 env_dropout=env_dropout,
             )
-            if bool(fk.get('run_shap', False)) and int(fold) == int(fk.get('shap_fold', 0)):
-                try:
-                    from shap_analysis import run_shap_analysis
-                    run_shap_analysis(
-                        trainer.model,
-                        trait=trait,
-                        dataset_name=d['dataset'],
-                        scaler=scaler,
-                        env_feat_method=env_feat_method,
-                        n_background=int(fk.get('shap_n_background', 50)),
-                        n_explain=int(fk.get('shap_n_explain', 100)),
-                        top_k=int(fk.get('shap_top_k', 100)),
-                        device=device,
-                        seed=int(fk.get('seed', 42)),
-                        chunk_size=int(chunk_size),
-                        chunk_id=(fk.get('shap_chunk_id', 0)),
-                        expected_env_dim=int(expected_env_dim),
-                        scale_geno=bool(fk.get('shap_scale_geno', False)),
-                        prefer_gradient=bool(fk.get('shap_prefer_gradient', True)),
-                        nsamples=int(fk.get('shap_nsamples', 200)),
-                    )
-                except Exception as e:
-                    print(f'  [警告] SHAP 分析失败（不影响评估输出）：{e}')
             preds_s = dl_predict_streaming(
                 trainer.model,
                 d['dataset'],
@@ -550,8 +454,28 @@ def run_grouped_cv_experiment(
                 m = compute_metrics(y_te[ei], preds[ei])
                 rows.append({'cv_mode': cv_mode, 'fold': fold, 'model': mt,
                              'env': ek, 'trait': trait, **m})
-                print(f'  [{mt}] {ek}: PCC={m["PCC"]:.4f} yp_std={m["yp_std"]:.6g} n_valid={m["n_valid"]}')
+                print(f'  [{mt}] {ek}: PCC={m["PCC"]:.4f} n_valid={m["n_valid"]}')
                 _append_pred_rows(mt, fold, ek, y_te[ei], preds[ei])
+
+            if bool(fk.get('run_shap', False)) and int(fold) == int(fk.get('shap_fold', 0)):
+                try:
+                    from shap_analysis import run_shap_analysis
+                    run_shap_analysis(
+                        model=trainer.model,
+                        trait=trait,
+                        dataset_name=d['dataset'],
+                        scaler=scaler,
+                        env_feat_method=env_feat_method,
+                        n_background=int(fk.get('shap_n_background', 50)),
+                        n_explain=int(fk.get('shap_n_explain', 100)),
+                        top_k=int(fk.get('shap_top_k', 100)),
+                        device=device,
+                        chunk_size=chunk_size,
+                        chunk_id=int(fk.get('shap_chunk_id', 0)),
+                        expected_env_dim=expected_env_dim,
+                    )
+                except Exception as e:
+                    print(f'  [SHAP] 分析失败: {e}')
 
         # -------- baselines --------
         if run_baselines:
@@ -568,7 +492,7 @@ def run_grouped_cv_experiment(
                 m = compute_metrics(y_te[ei], gblup_p)
                 rows.append({'cv_mode': cv_mode, 'fold': fold, 'model': 'GBLUP',
                              'env': ek, 'trait': trait, **m})
-                print(f'  [GBLUP] {ek}: PCC={m["PCC"]:.4f} yp_std={m["yp_std"]:.6g} n_valid={m["n_valid"]}')
+                print(f'  [GBLUP] {ek}: PCC={m["PCC"]:.4f} n_valid={m["n_valid"]}')
                 _append_pred_rows('GBLUP', fold, ek, y_te[ei], gblup_p)
 
             # GxEBLUP
@@ -579,24 +503,8 @@ def run_grouped_cv_experiment(
                 m = compute_metrics(y_te[ei], gxe_p[ei])
                 rows.append({'cv_mode': cv_mode, 'fold': fold, 'model': 'GxEBLUP',
                              'env': ek, 'trait': trait, **m})
-                print(f'  [GxEBLUP] {ek}: PCC={m["PCC"]:.4f} yp_std={m["yp_std"]:.6g} n_valid={m["n_valid"]}')
+                print(f'  [GxEBLUP] {ek}: PCC={m["PCC"]:.4f} n_valid={m["n_valid"]}')
                 _append_pred_rows('GxEBLUP', fold, ek, y_te[ei], gxe_p[ei])
-
-            # RandomForest
-            rf = RandomForestGxE(n_estimators=200)
-            scaler2 = DataScaler()
-            Xg = scaler2.fit_transform_geno(d['geno'])
-            Xe = scaler2.fit_transform_env(ef_tr)
-            Ytr_s = scaler2.fit_transform_pheno(y_tr)
-            rf.fit(Xg, Xe, Ytr_s)
-            Xe_te = scaler2.transform_env(ef_te)
-            rf_p = scaler2.inverse_pheno(rf.predict(Xg, Xe_te))
-            for ei, ek in enumerate(env_te_keys):
-                m = compute_metrics(y_te[ei], rf_p[ei])
-                rows.append({'cv_mode': cv_mode, 'fold': fold, 'model': 'RandomForest',
-                             'env': ek, 'trait': trait, **m})
-                print(f'  [RF] {ek}: PCC={m["PCC"]:.4f} yp_std={m["yp_std"]:.6g} n_valid={m["n_valid"]}')
-                _append_pred_rows('RandomForest', fold, ek, y_te[ei], rf_p[ei])
 
     df = pd.DataFrame(rows)
     out = RESULT_DIR / f'grouped_cv_{trait}_{cv_mode}.csv'
@@ -607,5 +515,24 @@ def run_grouped_cv_experiment(
     out_pred = RESULT_DIR / f'grouped_cv_{trait}_{cv_mode}_predictions.csv'
     df_pred.to_csv(out_pred, index=False)
     print(f'[GroupedCV] 保存: {out_pred}')
+
+    # -------- overall summary --------
+    # 跨所有折/环境汇总每个模型的总体性能（PCC_mean 为留一环境 CV 的主指标）
+    summary_rows = []
+    if not df.empty:
+        for model_name, sub in df.groupby('model'):
+            pccs = pd.to_numeric(sub['PCC'], errors='coerce').to_numpy(dtype=float)
+            pccs = pccs[np.isfinite(pccs)]
+            summary_rows.append({
+                'model': model_name,
+                'trait': trait,
+                'n_envs': int(sub['env'].nunique()),
+                'PCC_mean': float(np.nanmean(pccs)) if pccs.size else float('nan'),
+                'PCC_std': float(np.nanstd(pccs)) if pccs.size else float('nan'),
+            })
+    df_summary = pd.DataFrame(summary_rows)
+    out_summary = RESULT_DIR / f'grouped_cv_{trait}_{cv_mode}_overall_summary.csv'
+    df_summary.to_csv(out_summary, index=False)
+    print(f'[GroupedCV] 保存: {out_summary}')
     return df
 
