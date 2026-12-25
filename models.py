@@ -1,13 +1,12 @@
 """
 models.py
-主模型: GxETransNet  对比模型: DeepGXE, GEFormer, GBLUP, GxEBLUP, RandomForestGxE
+主模型: GxETransNet  对比模型: DeepGXE, GEFormer, GBLUP, GxEBLUP
 """
 import numpy as np
 from typing import List, Optional, Dict
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from sklearn.ensemble import RandomForestRegressor
 from sklearn.base import BaseEstimator, RegressorMixin
 
 
@@ -276,40 +275,6 @@ class GxEBLUP(BaseEstimator, RegressorMixin):
                 p  = np.mean(ps, 0) if ps else np.full(len(X_test), self.global_mean_)
             preds.append(p)
         return np.stack(preds, 0)
-
-
-class RandomForestGxE(BaseEstimator, RegressorMixin):
-    """对比模型: 随机森林 [geno;env] 拼接"""
-    def __init__(self, n_estimators=200, max_features='sqrt',
-                 min_samples_leaf=3, n_jobs=-1, random_state=42):
-        self.n_estimators = n_estimators; self.max_features = max_features
-        self.min_samples_leaf = min_samples_leaf; self.n_jobs = n_jobs
-        self.random_state = random_state
-        self.model_ = None
-    def fit(self, X_geno, env_feats, pheno):
-        recs, labs = [], []
-        for e in range(pheno.shape[0]):
-            for n in range(pheno.shape[1]):
-                y = pheno[e, n]
-                if np.isnan(y): continue
-                recs.append(np.concatenate([X_geno[n], env_feats[e]]))
-                labs.append(y)
-        self.model_ = RandomForestRegressor(
-            n_estimators=self.n_estimators, max_features=self.max_features,
-            min_samples_leaf=self.min_samples_leaf, n_jobs=self.n_jobs,
-            random_state=self.random_state)
-        self.model_.fit(np.stack(recs), np.array(labs, np.float32))
-        return self
-    def predict(self, X_geno_test, env_feats_test):
-        M = len(X_geno_test)
-        return np.stack([
-            self.model_.predict(
-                np.concatenate([X_geno_test, np.tile(env_feats_test[e], (M, 1))], 1))
-            for e in range(len(env_feats_test))], 0)
-    @property
-    def feature_importances_(self):
-        if self.model_ is None: raise RuntimeError('模型尚未训练')
-        return self.model_.feature_importances_
 
 
 # ===========================================================
