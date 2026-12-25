@@ -1,7 +1,7 @@
 """
 shap_analysis.py - SHAP 可解释性分析
 
-对训练好的模型（DeepGXE/GEFormer）进行 SHAP 分析：
+对训练好的模型行 SHAP 分析：
 1. 计算每个 SNP 位点和环境变量的 SHAP 值
 2. 输出前100个重要特征（位点/环境）及其贡献值
 3. 生成可视化图表
